@@ -22,10 +22,9 @@ st.set_page_config(
     layout="wide",
 )
 
-APP_VERSION = "OU-CORNER v1.0"
+APP_VERSION = "OU-CORNER v1.0.2"
 HONG_KONG_TZ = "Asia/Hong_Kong"
 
-# 英超在 Football-Data.co.uk 的代碼是 E0
 LEAGUE_CODE = "E0"
 SEASONS = ["2324", "2425", "2526", "2627"]
 DATA_DIR = "data"
@@ -97,7 +96,6 @@ def load_football_data() -> pd.DataFrame:
     df = df.dropna(subset=["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"])
     df = df.sort_values("Date").reset_index(drop=True)
 
-    # 同一日期、主隊、客隊只保留一次
     df = df.drop_duplicates(
         subset=["Date", "HomeTeam", "AwayTeam"],
         keep="last",
@@ -177,9 +175,7 @@ def corners_over_probability(
     for k in range(max_corners + 1):
         under += negbin_pmf(k)
 
-    # 防止浮點誤差令概率超出 0 至 1
     under = min(1.0, max(0.0, under))
-
     return 1.0 - under
 
 
@@ -233,37 +229,37 @@ def team_recent_features(
         else:
             attack = team_matches["FTAG"].mean()
             defense = team_matches["FTHG"].mean()
+
+        return {
+            "sample": len(team_matches),
+            "attack": attack,
+            "defense": defense,
+            "corners_for": np.nan,
+            "corners_against": np.nan,
+        }
+
+    if as_home:
+        corners_for = team_matches["HC"].mean()
+        corners_against = team_matches["AC"].mean()
     else:
-        if as_home:
-            corners_for = team_matches["HC"].mean()
-            corners_against = team_matches["AC"].mean()
-        else:
-            corners_for = team_matches["AC"].mean()
-            corners_against = team_matches["HC"].mean()
+        corners_for = team_matches["AC"].mean()
+        corners_against = team_matches["HC"].mean()
 
-        if pd.isna(corners_for) or pd.isna(corners_against):
-            return {
-                "sample": len(team_matches),
-                "attack": np.nan,
-                "defense": np.nan,
-                "corners_for": np.nan,
-                "corners_against": np.nan,
-            }
-
+    if pd.isna(corners_for) or pd.isna(corners_against):
         return {
             "sample": len(team_matches),
             "attack": np.nan,
             "defense": np.nan,
-            "corners_for": corners_for,
-            "corners_against": corners_against,
+            "corners_for": np.nan,
+            "corners_against": np.nan,
         }
 
     return {
         "sample": len(team_matches),
-        "attack": attack,
-        "defense": defense,
-        "corners_for": np.nan,
-        "corners_against": np.nan,
+        "attack": np.nan,
+        "defense": np.nan,
+        "corners_for": corners_for,
+        "corners_against": corners_against,
     }
 
 
@@ -286,8 +282,6 @@ def predict_match(
         if home_features["sample"] < MIN_HISTORY or away_features["sample"] < MIN_HISTORY:
             return {"status": "資料不足", "reason": "任一隊近況樣本少於 8 場"}
 
-        # 簡化攻防調整：
-        # 主隊預期入球 = 聯賽平均 x 主隊攻擊 / 聯賽平均 x 客隊防守 / 聯賽平均
         lam_home = (
             league_mean_goals
             * (home_features["attack"] / league_mean_goals)
@@ -323,7 +317,10 @@ def predict_match(
         or pd.isna(home_features["corners_for"])
         or pd.isna(away_features["corners_for"])
     ):
-        return {"status": "資料不足", "reason": "任一隊角球樣本少於 8 場或角球資料缺失"}
+        return {
+            "status": "資料不足",
+            "reason": "任一隊角球樣本少於 8 場或角球資料缺失",
+        }
 
     lam_home_corners = (
         league_mean_corners
@@ -460,7 +457,9 @@ st.caption(
 df = load_football_data()
 
 if df.empty:
-    st.error("未能載入任何英超歷史資料。請檢查網絡連線，或確認 Football-Data.co.uk 的 CSV 下載連結及欄位。")
+    st.error(
+        "未能載入任何英超歷史資料。請檢查網絡連線，或確認 Football-Data.co.uk 的 CSV 下載連結及欄位。"
+    )
     st.stop()
 
 latest_match_date = df["Date"].max()
@@ -526,7 +525,9 @@ with tab_analysis:
                 f"資料不足，不輸出預測。原因：{prediction.get('reason', '未提供')}"
             )
         else:
-            st.success("已產生概率估計；如未填寫已核實賠率，這不是投注價值判斷。")
+            st.success(
+                "已產生概率估計；如未填寫已核實賠率，這不是投注價值判斷。"
+            )
 
             metric_cols = st.columns(4)
             metric_cols[0].metric(
@@ -545,21 +546,6 @@ with tab_analysis:
                 "盤線",
                 f"{prediction['line']}",
             )
-
-detail = pd.DataFrame(
-    [
-        {
-            "球隊": "主隊",
-            "預期貢獻": f"{prediction['home_expected']:.2f}",
-            "近況樣本": f"{prediction['home_sample']} 場",
-        },
-        {
-            "球隊": "客隊",
-            "預期貢獻": f"{prediction['away_expected']:.2f}",
-            "近況樣本": f"{prediction['away_sample']} 場",
-        },
-    ]
-)
 
             st.markdown("#### 模型輸入")
 
@@ -595,8 +581,11 @@ detail = pd.DataFrame(
                 )
 
             st.markdown("#### 投注價值")
+
             if odds_over:
-                ev_over = expected_value(prediction["over_probability"], odds_over)
+                ev_over = expected_value(
+                    prediction["over_probability"], odds_over
+                )
                 st.metric(
                     "大盤期望回報（每 1 單位）",
                     f"{ev_over:+.3f}",
@@ -606,7 +595,9 @@ detail = pd.DataFrame(
                 st.info("未填寫大盤賠率：只顯示概率，不判斷投注價值。")
 
             if odds_under:
-                ev_under = expected_value(prediction["under_probability"], odds_under)
+                ev_under = expected_value(
+                    prediction["under_probability"], odds_under
+                )
                 st.metric(
                     "小盤期望回報（每 1 單位）",
                     f"{ev_under:+.3f}",

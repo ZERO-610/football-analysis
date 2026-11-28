@@ -546,20 +546,20 @@ with tab_analysis:
                 f"{prediction['line']}",
             )
 
-            detail = pd.DataFrame(
-                {
-                    ["主隊", "客隊"],
-                    [
-                        f"{prediction['home_expected']:.2f}",
-                        f"{prediction['away_expected']:.2f}",
-                    ],
-                    [
-                        f"{prediction['home_sample']} 場",
-                        f"{prediction['away_sample']} 場",
-                    ],
-                },
-                index=["預期貢獻", "近況樣本"],
-            ).T
+detail = pd.DataFrame(
+    [
+        {
+            "球隊": "主隊",
+            "預期貢獻": f"{prediction['home_expected']:.2f}",
+            "近況樣本": f"{prediction['home_sample']} 場",
+        },
+        {
+            "球隊": "客隊",
+            "預期貢獻": f"{prediction['away_expected']:.2f}",
+            "近況樣本": f"{prediction['away_sample']} 場",
+        },
+    ]
+)
 
             st.markdown("#### 模型輸入")
             st.dataframe(detail, use_container_width=True)

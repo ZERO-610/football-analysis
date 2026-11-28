@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-英超入球大小 2.5 及角球大小 9.5 賽前分析程式
+英超入球及角球賽前分析程式
 資料來源：Football-Data.co.uk 公開 CSV
-模型：主客場攻防調整 Poisson（入球）／負二項基準（角球）
+功能：
+- 全場入球大小：1.5 / 2.5 / 3.5
+- 半場入球大小：0.5 / 1.5 / 2.5
+- 全場角球大小：8.5 / 9.5 / 10.5
+- 半場角球大小：3.5 / 4.5 / 5.5（暫無上半場角球資料來源，只顯示資料不足）
 回測：時間順序走步回測；每場只使用當時已完場資料
 """
 
@@ -22,22 +26,24 @@ st.set_page_config(
     layout="wide",
 )
 
-APP_VERSION = "OU-CORNER v1.0.2"
-HONG_KONG_TZ = "Asia/Hong_Kong"
-
+APP_VERSION = "OU-CORNER v1.1"
 LEAGUE_CODE = "E0"
 SEASONS = ["2324", "2425", "2526", "2627"]
 DATA_DIR = "data"
 CACHE_HOURS = 12
 
-GOAL_LINE = 2.5
-CORNER_LINE = 9.5
+# 可選盤線
+GOAL_LINES = [1.5, 2.5, 3.5]
+HT_GOAL_LINES = [0.5, 1.5, 2.5]
+CORNER_LINES = [8.5, 9.5, 10.5]
+HT_CORNER_LINES = [3.5, 4.5, 5.5]
+
 MIN_HISTORY = 8
 MAX_HISTORY = 60
 
 
 # ---------------------------------------------------------------
-# 串流快取
+# 資料下載及清洗
 # ---------------------------------------------------------------
 
 @st.cache_data(ttl=3600 * CACHE_HOURS, show_spinner="正在下載及整理英超歷史資料…")
@@ -65,24 +71,25 @@ def load_football_data() -> pd.DataFrame:
             continue
 
         try:
-            df = pd.read_csv(io.BytesIO(raw), low_memory=False)
+            season_df = pd.read_csv(io.BytesIO(raw), low_memory=False)
         except Exception as exc:
             st.warning(f"未能讀取 {season} 賽季 CSV：{exc}")
             continue
 
         required = [
-            "Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG",
-            "HC", "AC", "B365H", "B365D", "B365A"
+            "Date", "HomeTeam", "AwayTeam",
+            "FTHG", "FTAG", "HTHG", "HTAG",
+            "HC", "AC"
         ]
-        missing = [c for c in required if c not in df.columns]
+
+        missing = [col for col in required if col not in season_df.columns]
         if missing:
             st.warning(f"{season} 賽季缺少欄位：{', '.join(missing)}")
             continue
 
-        df = df[required].copy()
-        df["Season"] = f"20{season[:2]}-{season[2:]}"
-
-        frames.append(df)
+        season_df = season_df[required].copy()
+        season_df["Season"] = f"20{season[:2]}-{season[2:]}"
+        frames.append(season_df)
 
     if not frames:
         return pd.DataFrame()
@@ -90,10 +97,16 @@ def load_football_data() -> pd.DataFrame:
     df = pd.concat(frames, ignore_index=True)
 
     df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
-    for col in ["FTHG", "FTAG", "HC", "AC"]:
+
+    numeric_columns = [
+        "FTHG", "FTAG", "HTHG", "HTAG", "HC", "AC"
+    ]
+    for col in numeric_columns:
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    df = df.dropna(subset=["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"])
+    df = df.dropna(
+        subset=["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]
+    )
     df = df.sort_values("Date").reset_index(drop=True)
 
     df = df.drop_duplicates(
@@ -102,18 +115,22 @@ def load_football_data() -> pd.DataFrame:
     ).reset_index(drop=True)
 
     df["TotalGoals"] = df["FTHG"] + df["FTAG"]
+    df["HTTotalGoals"] = df["HTHG"] + df["HTAG"]
     df["TotalCorners"] = df["HC"] + df["AC"]
-    df["GoalsOver25"] = (df["TotalGoals"] > GOAL_LINE).astype(int)
-    df["CornersOver95"] = (df["TotalCorners"] > CORNER_LINE).astype(int)
+
     df["GoalsDataComplete"] = True
+    df["HTGoalsDataComplete"] = (
+        df["HTHG"].notna() & df["HTAG"].notna()
+    )
     df["CornersDataComplete"] = df["HC"].notna() & df["AC"].notna()
+    df["HTCornersDataComplete"] = False
 
     df["DataDownloadedAt"] = datetime.now(timezone.utc).isoformat()
     return df
 
 
 # ---------------------------------------------------------------
-# 統計工具
+# 概率工具
 # ---------------------------------------------------------------
 
 def poisson_pmf(k: int, lam: float) -> float:
@@ -122,17 +139,18 @@ def poisson_pmf(k: int, lam: float) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
-def poisson_cdf(k: int, lam: float) -> float:
-    return sum(poisson_pmf(i, lam) for i in range(k + 1))
-
-
-def goals_over_probability(lam_home: float, lam_away: float, line: float) -> float:
+def goals_over_probability(
+    lam_home: float,
+    lam_away: float,
+    line: float,
+) -> float:
     """以主客隊入球獨立 Poisson 計算總入球大於指定盤線的概率。"""
     max_goals = 12
     over = 0.0
 
     for home_goals in range(max_goals + 1):
         p_home = poisson_pmf(home_goals, lam_home)
+
         for away_goals in range(max_goals + 1):
             if home_goals + away_goals > line:
                 over += p_home * poisson_pmf(away_goals, lam_away)
@@ -152,7 +170,6 @@ def corners_over_probability(
     """
     lam_total = max(0.1, lam_home + lam_away)
 
-    # 負二項式參數 r 可為小數，因此不可使用 math.comb()
     r = lam_total / max(0.05, dispersion - 1.0)
     p = dispersion / (dispersion + lam_total)
 
@@ -170,19 +187,13 @@ def corners_over_probability(
         return math.exp(log_pmf)
 
     max_corners = 40
-
     under = 0.0
+
     for k in range(max_corners + 1):
         under += negbin_pmf(k)
 
     under = min(1.0, max(0.0, under))
     return 1.0 - under
-
-
-def decimal_odds_implied_probability(odds: float) -> float:
-    if odds is None or odds <= 1.0:
-        return np.nan
-    return 1.0 / odds
 
 
 def expected_value(model_probability: float, odds: float) -> float:
@@ -193,47 +204,71 @@ def expected_value(model_probability: float, odds: float) -> float:
 
 
 # ---------------------------------------------------------------
-# 賽前攻防及角球特徵
+# 特徵計算
 # ---------------------------------------------------------------
 
-def team_recent_features(
+def team_goals_features(
     history: pd.DataFrame,
     team: str,
     as_home: bool,
-    market: str,
+    period: str,
 ) -> dict:
     """
-    使用該隊最近 MAX_HISTORY 場已完場比賽計算：
-    - 入球：主場／客場攻擊及防守強度
-    - 角球：主場／客場取得及被取得角球
-    只使用 history 內已完場資料，因此可用於時間順序回測。
+    period = full_time 或 half_time
+    計算該隊最近 MAX_HISTORY 場的攻擊及防守強度。
     """
     if as_home:
         team_matches = history[history["HomeTeam"] == team].tail(MAX_HISTORY)
     else:
         team_matches = history[history["AwayTeam"] == team].tail(MAX_HISTORY)
 
-    if len(team_matches) < MIN_HISTORY:
+    sample = len(team_matches)
+
+    if sample < MIN_HISTORY:
         return {
-            "sample": len(team_matches),
+            "sample": sample,
             "attack": np.nan,
             "defense": np.nan,
-            "corners_for": np.nan,
-            "corners_against": np.nan,
         }
 
-    if market == "goals":
+    if period == "full_time":
         if as_home:
             attack = team_matches["FTHG"].mean()
             defense = team_matches["FTAG"].mean()
         else:
             attack = team_matches["FTAG"].mean()
             defense = team_matches["FTHG"].mean()
+    else:
+        if as_home:
+            attack = team_matches["HTHG"].mean()
+            defense = team_matches["HTAG"].mean()
+        else:
+            attack = team_matches["HTAG"].mean()
+            defense = team_matches["HTHG"].mean()
 
+    return {
+        "sample": sample,
+        "attack": attack,
+        "defense": defense,
+    }
+
+
+def team_corners_features(
+    history: pd.DataFrame,
+    team: str,
+    as_home: bool,
+) -> dict:
+    """計算該隊最近 MAX_HISTORY 場的取得及被取得全場角球。"""
+    if as_home:
+        team_matches = history[history["HomeTeam"] == team].tail(MAX_HISTORY)
+    else:
+        team_matches = history[history["AwayTeam"] == team].tail(MAX_HISTORY)
+
+    sample = len(team_matches)
+
+    if sample < MIN_HISTORY:
         return {
-            "sample": len(team_matches),
-            "attack": attack,
-            "defense": defense,
+            "sample": sample,
             "corners_for": np.nan,
             "corners_against": np.nan,
         }
@@ -247,69 +282,134 @@ def team_recent_features(
 
     if pd.isna(corners_for) or pd.isna(corners_against):
         return {
-            "sample": len(team_matches),
-            "attack": np.nan,
-            "defense": np.nan,
+            "sample": sample,
             "corners_for": np.nan,
             "corners_against": np.nan,
         }
 
     return {
-        "sample": len(team_matches),
-        "attack": np.nan,
-        "defense": np.nan,
+        "sample": sample,
         "corners_for": corners_for,
         "corners_against": corners_against,
     }
 
 
-def predict_match(
+# ---------------------------------------------------------------
+# 預測模型
+# ---------------------------------------------------------------
+
+def predict_goals(
     history: pd.DataFrame,
     home_team: str,
     away_team: str,
-    market: str,
+    line: float,
+    period: str,
 ) -> dict:
     """
-    history 必須只包含「開賽前已完場」的比賽。
+    period = full_time 或 half_time
+    使用主客場攻防調整 Poisson 模型。
     """
-    league_mean_goals = history["TotalGoals"].mean() / 2.0
+    if period == "full_time":
+        target_column = "TotalGoals"
+        market_name = "全場入球大小"
+    else:
+        target_column = "HTTotalGoals"
+        market_name = "半場入球大小"
+
+    valid_history = history[history["HTGoalsDataComplete"] == True]
+
+    if period == "half_time" and valid_history.empty:
+        return {
+            "status": "資料不足",
+            "reason": "沒有可用的上半場入球資料",
+        }
+
+    if period == "half_time":
+        league_mean = valid_history[target_column].mean() / 2.0
+    else:
+        league_mean = history[target_column].mean() / 2.0
+
+    if pd.isna(league_mean) or league_mean <= 0:
+        return {
+            "status": "資料不足",
+            "reason": "聯賽平均入球資料不足",
+        }
+
+    home_features = team_goals_features(
+        history, home_team, True, period
+    )
+    away_features = team_goals_features(
+        history, away_team, False, period
+    )
+
+    if (
+        home_features["sample"] < MIN_HISTORY
+        or away_features["sample"] < MIN_HISTORY
+    ):
+        return {
+            "status": "資料不足",
+            "reason": "任一隊近況樣本少於 8 場",
+        }
+
+    lam_home = (
+        league_mean
+        * (home_features["attack"] / league_mean)
+        * (away_features["defense"] / league_mean)
+    )
+    lam_away = (
+        league_mean
+        * (away_features["attack"] / league_mean)
+        * (home_features["defense"] / league_mean)
+    )
+
+    lam_home = float(np.clip(lam_home, 0.05, 4.5))
+    lam_away = float(np.clip(lam_away, 0.05, 4.5))
+
+    over_probability = goals_over_probability(
+        lam_home, lam_away, line
+    )
+
+    return {
+        "status": "有概率、無價格",
+        "market": market_name,
+        "line": line,
+        "home_expected": lam_home,
+        "away_expected": lam_away,
+        "total_expected": lam_home + lam_away,
+        "over_probability": over_probability,
+        "under_probability": 1.0 - over_probability,
+        "home_sample": home_features["sample"],
+        "away_sample": away_features["sample"],
+    }
+
+
+def predict_corners(
+    history: pd.DataFrame,
+    home_team: str,
+    away_team: str,
+    line: float,
+    period: str,
+) -> dict:
+    """
+    period = full_time 或 half_time
+    半場角球目前沒有可靠資料來源，因此不輸出假預測。
+    """
+    if period == "half_time":
+        return {
+            "status": "資料不足",
+            "reason": "暫無上半場角球資料來源；不能由全場角球除二推算",
+        }
+
     league_mean_corners = history["TotalCorners"].mean() / 2.0
 
-    home_features = team_recent_features(history, home_team, True, market)
-    away_features = team_recent_features(history, away_team, False, market)
-
-    if market == "goals":
-        if home_features["sample"] < MIN_HISTORY or away_features["sample"] < MIN_HISTORY:
-            return {"status": "資料不足", "reason": "任一隊近況樣本少於 8 場"}
-
-        lam_home = (
-            league_mean_goals
-            * (home_features["attack"] / league_mean_goals)
-            * (away_features["defense"] / league_mean_goals)
-        )
-        lam_away = (
-            league_mean_goals
-            * (away_features["attack"] / league_mean_goals)
-            * (home_features["defense"] / league_mean_goals)
-        )
-
-        lam_home = float(np.clip(lam_home, 0.15, 4.5))
-        lam_away = float(np.clip(lam_away, 0.15, 4.5))
-
-        over_probability = goals_over_probability(lam_home, lam_away, GOAL_LINE)
-
+    if pd.isna(league_mean_corners) or league_mean_corners <= 0:
         return {
-            "status": "有概率、無價格",
-            "market": "入球大小",
-            "line": GOAL_LINE,
-            "home_expected": lam_home,
-            "away_expected": lam_away,
-            "total_expected": lam_home + lam_away,
-            "over_probability": over_probability,
-            "under_probability": 1.0 - over_probability,
-            "home_sample": home_features["sample"],
-            "away_sample": away_features["sample"],
+            "status": "資料不足",
+            "reason": "聯賽平均角球資料不足",
         }
+
+    home_features = team_corners_features(history, home_team, True)
+    away_features = team_corners_features(history, away_team, False)
 
     if (
         home_features["sample"] < MIN_HISTORY
@@ -339,13 +439,13 @@ def predict_match(
     over_probability = corners_over_probability(
         lam_home_corners,
         lam_away_corners,
-        CORNER_LINE,
+        line,
     )
 
     return {
         "status": "有概率、無價格",
-        "market": "角球大小",
-        "line": CORNER_LINE,
+        "market": "全場角球大小",
+        "line": line,
         "home_expected": lam_home_corners,
         "away_expected": lam_away_corners,
         "total_expected": lam_home_corners + lam_away_corners,
@@ -356,14 +456,50 @@ def predict_match(
     }
 
 
+def predict_match(
+    history: pd.DataFrame,
+    home_team: str,
+    away_team: str,
+    market_key: str,
+    line: float,
+) -> dict:
+    if market_key == "full_time_goals":
+        return predict_goals(
+            history, home_team, away_team, line, "full_time"
+        )
+
+    if market_key == "half_time_goals":
+        return predict_goals(
+            history, home_team, away_team, line, "half_time"
+        )
+
+    if market_key == "full_time_corners":
+        return predict_corners(
+            history, home_team, away_team, line, "full_time"
+        )
+
+    if market_key == "half_time_corners":
+        return predict_corners(
+            history, home_team, away_team, line, "half_time"
+        )
+
+    return {
+        "status": "資料不足",
+        "reason": "未支援的市場",
+    }
+
+
 # ---------------------------------------------------------------
 # 時間順序回測
 # ---------------------------------------------------------------
 
-def walk_forward_backtest(df: pd.DataFrame, market: str) -> pd.DataFrame:
+def walk_forward_backtest(
+    df: pd.DataFrame,
+    market_key: str,
+    line: float,
+) -> pd.DataFrame:
     """
     每場比賽只使用較早日期的已完場資料。
-    沒有足夠近況樣本、或角球資料缺失的場次，不列入回測。
     """
     records = []
     df = df.sort_values("Date").reset_index(drop=True)
@@ -376,19 +512,23 @@ def walk_forward_backtest(df: pd.DataFrame, market: str) -> pd.DataFrame:
             history,
             match["HomeTeam"],
             match["AwayTeam"],
-            market,
+            market_key,
+            line,
         )
 
         if prediction["status"] != "有概率、無價格":
             continue
 
-        actual = (
-            match["TotalGoals"] if market == "goals" else match["TotalCorners"]
-        )
-        actual_over = (
-            match["GoalsOver25"] if market == "goals" else match["CornersOver95"]
-        )
+        if market_key == "full_time_goals":
+            actual_total = match["TotalGoals"]
+        elif market_key == "half_time_goals":
+            actual_total = match["HTTotalGoals"]
+        elif market_key == "full_time_corners":
+            actual_total = match["TotalCorners"]
+        else:
+            continue
 
+        actual_over = int(actual_total > line)
         model_over = prediction["over_probability"]
         brier_over = (model_over - actual_over) ** 2
 
@@ -398,7 +538,8 @@ def walk_forward_backtest(df: pd.DataFrame, market: str) -> pd.DataFrame:
                 "Season": match["Season"],
                 "HomeTeam": match["HomeTeam"],
                 "AwayTeam": match["AwayTeam"],
-                "ActualTotal": actual,
+                "Line": line,
+                "ActualTotal": actual_total,
                 "ActualOver": actual_over,
                 "ModelOverProbability": model_over,
                 "ModelUnderProbability": 1.0 - model_over,
@@ -412,12 +553,11 @@ def walk_forward_backtest(df: pd.DataFrame, market: str) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def calibration_table(results: pd.DataFrame, bins=None) -> pd.DataFrame:
+def calibration_table(results: pd.DataFrame) -> pd.DataFrame:
     if results.empty:
         return pd.DataFrame()
 
-    if bins is None:
-        bins = [0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0001]
+    bins = [0.0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 1.0001]
 
     results = results.copy()
     results["ProbabilityBucket"] = pd.cut(
@@ -439,7 +579,8 @@ def calibration_table(results: pd.DataFrame, bins=None) -> pd.DataFrame:
     )
 
     calibration["CalibrationGap"] = (
-        calibration["ActualOverRate"] - calibration["AverageModelOver"]
+        calibration["ActualOverRate"]
+        - calibration["AverageModelOver"]
     )
     return calibration
 
@@ -450,8 +591,8 @@ def calibration_table(results: pd.DataFrame, bins=None) -> pd.DataFrame:
 
 st.title("英超入球及角球賽前分析")
 st.caption(
-    f"模型版本：{APP_VERSION}｜市場：全場入球 {GOAL_LINE}、全場角球 {CORNER_LINE}｜"
-    "資料來源：Football-Data.co.uk 公開 CSV"
+    f"模型版本：{APP_VERSION}｜資料來源：Football-Data.co.uk 公開 CSV｜"
+    "半場角球暫無上半場角球資料來源，程式不會以全場角球除二代替。"
 )
 
 df = load_football_data()
@@ -465,7 +606,7 @@ if df.empty:
 latest_match_date = df["Date"].max()
 st.info(
     f"已載入 {len(df):,} 場英超紀錄；最新已完場比賽日期："
-    f"{latest_match_date.strftime('%Y-%m-%d')}（香港時間顯示以來源日期為準）。"
+    f"{latest_match_date.strftime('%Y-%m-%d')}。"
 )
 
 tab_analysis, tab_backtest, tab_quality = st.tabs(
@@ -493,10 +634,32 @@ with tab_analysis:
     with col3:
         market = st.selectbox(
             "市場",
-            ["入球大小 2.5", "角球大小 9.5"],
+            [
+                "全場入球大小",
+                "半場入球大小",
+                "全場角球大小",
+                "半場角球大小",
+            ],
         )
 
-    market_key = "goals" if market.startswith("入球") else "corners"
+    if market == "全場入球大小":
+        market_key = "full_time_goals"
+        available_lines = GOAL_LINES
+    elif market == "半場入球大小":
+        market_key = "half_time_goals"
+        available_lines = HT_GOAL_LINES
+    elif market == "全場角球大小":
+        market_key = "full_time_corners"
+        available_lines = CORNER_LINES
+    else:
+        market_key = "half_time_corners"
+        available_lines = HT_CORNER_LINES
+
+    line = st.selectbox(
+        "中位數／盤線",
+        available_lines,
+        format_func=lambda x: f"{x}",
+    )
 
     col_odds_over, col_odds_under = st.columns(2)
     with col_odds_over:
@@ -506,7 +669,6 @@ with tab_analysis:
             max_value=100.0,
             value=None,
             step=0.01,
-            help="只在你已核實實際賠率後填寫；沒有賠率時，程式只輸出概率，不輸出期望回報。",
         )
     with col_odds_under:
         odds_under = st.number_input(
@@ -518,7 +680,13 @@ with tab_analysis:
         )
 
     if st.button("產生分析", type="primary"):
-        prediction = predict_match(df, home_team, away_team, market_key)
+        prediction = predict_match(
+            df,
+            home_team,
+            away_team,
+            market_key,
+            line,
+        )
 
         if prediction["status"] != "有概率、無價格":
             st.error(
@@ -566,18 +734,18 @@ with tab_analysis:
 
             st.dataframe(detail, use_container_width=True)
 
-            if market_key == "goals":
+            if market_key in ["full_time_goals", "half_time_goals"]:
                 st.markdown("#### 入球解讀")
                 st.write(
                     "主隊預期入球與客隊預期入球相加為預期總入球。"
-                    "大 2.5 概率由主、客隊入球獨立 Poisson 分布計算。"
+                    "大盤概率由主、客隊入球獨立 Poisson 分布計算。"
                 )
             else:
                 st.markdown("#### 角球解讀")
                 st.write(
-                    "角球模型使用主隊取得角球、客隊被取得角球，"
+                    "全場角球模型使用主隊取得角球、客隊被取得角球，"
                     "以及客隊取得角球、主隊被取得角球作雙向調整；"
-                    "總角球以負二項式分散參數 1.25 估計，比 Poisson 更保留波動。"
+                    "總角球以負二項式分散參數 1.25 估計。"
                 )
 
             st.markdown("#### 投注價值")
@@ -614,16 +782,44 @@ with tab_analysis:
 with tab_backtest:
     st.subheader("時間順序回測")
     st.caption(
-        "每場只使用該場開賽前已完場的歷史資料；沒有足夠樣本或角球資料缺失的場次會被剔除。"
+        "每場只使用該場開賽前已完場的歷史資料；沒有足夠樣本或資料缺失的場次會被剔除。"
     )
 
-    col_market, col_season = st.columns(2)
+    col_market, col_line, col_season = st.columns(3)
+
     with col_market:
         backtest_market = st.selectbox(
             "回測市場",
-            ["入球大小 2.5", "角球大小 9.5"],
+            [
+                "全場入球大小",
+                "半場入球大小",
+                "全場角球大小",
+                "半場角球大小",
+            ],
             key="backtest_market",
         )
+
+    if backtest_market == "全場入球大小":
+        backtest_market_key = "full_time_goals"
+        backtest_lines = GOAL_LINES
+    elif backtest_market == "半場入球大小":
+        backtest_market_key = "half_time_goals"
+        backtest_lines = HT_GOAL_LINES
+    elif backtest_market == "全場角球大小":
+        backtest_market_key = "full_time_corners"
+        backtest_lines = CORNER_LINES
+    else:
+        backtest_market_key = "half_time_corners"
+        backtest_lines = HT_CORNER_LINES
+
+    with col_line:
+        backtest_line = st.selectbox(
+            "回測盤線",
+            backtest_lines,
+            key="backtest_line",
+            format_func=lambda x: f"{x}",
+        )
+
     with col_season:
         selected_season = st.selectbox(
             "賽季",
@@ -631,14 +827,18 @@ with tab_backtest:
             key="backtest_season",
         )
 
-    market_key = "goals" if backtest_market.startswith("入球") else "corners"
-
     if st.button("執行回測", type="primary", key="run_backtest"):
         with st.spinner("正在按時間順序回測…"):
-            results = walk_forward_backtest(df, market_key)
+            results = walk_forward_backtest(
+                df,
+                backtest_market_key,
+                backtest_line,
+            )
 
         if results.empty:
-            st.warning("沒有符合最低樣本要求的回測場次。")
+            st.warning(
+                "沒有符合最低樣本要求的回測場次，或該市場暫無可用資料來源。"
+            )
         else:
             if selected_season != "全部賽季":
                 results = results[results["Season"] == selected_season]
@@ -666,7 +866,7 @@ with tab_backtest:
                     results.tail(20)[
                         [
                             "Date", "HomeTeam", "AwayTeam",
-                            "ActualTotal", "ActualOver",
+                            "Line", "ActualTotal", "ActualOver",
                             "ModelOverProbability", "BrierScoreOver",
                         ]
                     ],
@@ -678,7 +878,7 @@ with tab_backtest:
                 st.download_button(
                     "下載回測結果 CSV",
                     data=csv_buffer.getvalue().encode("utf-8-sig"),
-                    file_name=f"backtest_{market_key}.csv",
+                    file_name=f"backtest_{backtest_market_key}_{backtest_line}.csv",
                     mime="text/csv",
                 )
 
@@ -691,30 +891,26 @@ with tab_quality:
         .agg(
             Matches=("Date", "count"),
             GoalsComplete=("GoalsDataComplete", "sum"),
+            HalfTimeGoalsComplete=("HTGoalsDataComplete", "sum"),
             CornersComplete=("CornersDataComplete", "sum"),
-            MissingCorners=("CornersDataComplete", lambda x: (~x).sum()),
+            HalfTimeCornersComplete=("HTCornersDataComplete", "sum"),
         )
         .reset_index()
     )
-    quality["CornerMissingRate"] = (
-        quality["MissingCorners"] / quality["Matches"]
-    )
     st.dataframe(quality, use_container_width=True)
 
-    st.markdown("#### 資料來源")
+    st.markdown("#### 資料來源及限制")
     st.write(
-        "資料來源：Football-Data.co.uk 英超 CSV。"
-        "程式會快取已下載檔案；如來源更新，請刪除 `data/` 資料夾後重新啟動。"
+        "全場入球、半場入球及全場角球來自 Football-Data.co.uk 英超 CSV。"
+        "半場入球使用 HTHG 及 HTAG；全場角球使用 HC 及 AC。"
     )
     st.write(
-        "模型限制：第一版未使用 xG、傷停、正選、賽程密度、裁判及即場資料；"
+        "半場角球目前沒有可靠的上半場角球資料來源。"
+        "程式不會把全場角球除以二當作半場角球，因此該市場暫不輸出預測。"
+    )
+    st.write(
+        "模型限制：未使用 xG、傷停、正選、賽程密度、裁判及即場資料；"
         "角球模型亦未按對手踢法、比賽情境及近期戰術變化作細緻調整。"
-    )
-
-    st.markdown("#### 部署注意")
-    st.write(
-        "如日後接入 API-Football 等服務，API 金鑰應放在 Streamlit Secrets，"
-        "不可寫入原始碼或提交到 GitHub。"
     )
 
 st.divider()

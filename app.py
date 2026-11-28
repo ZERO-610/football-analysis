@@ -562,6 +562,22 @@ detail = pd.DataFrame(
 )
 
             st.markdown("#### 模型輸入")
+
+            detail = pd.DataFrame(
+                [
+                    {
+                        "球隊": "主隊",
+                        "預期貢獻": f"{prediction['home_expected']:.2f}",
+                        "近況樣本": f"{prediction['home_sample']} 場",
+                    },
+                    {
+                        "球隊": "客隊",
+                        "預期貢獻": f"{prediction['away_expected']:.2f}",
+                        "近況樣本": f"{prediction['away_sample']} 場",
+                    },
+                ]
+            )
+
             st.dataframe(detail, use_container_width=True)
 
             if market_key == "goals":

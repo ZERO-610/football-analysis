@@ -149,19 +149,37 @@ def corners_over_probability(
     dispersion: float = 1.25,
 ) -> float:
     """
-    以總角球均值及簡化負二項式分散參數計算大於指定盤線的概率。
-    dispersion > 1 表示比 Poisson 更分散；這是第一版固定參數。
+    以總角球均值及負二項式分散參數計算大於指定盤線的概率。
+    dispersion > 1 表示比 Poisson 更分散。
     """
     lam_total = max(0.1, lam_home + lam_away)
+
+    # 負二項式參數 r 可為小數，因此不可使用 math.comb()
     r = lam_total / max(0.05, dispersion - 1.0)
     p = dispersion / (dispersion + lam_total)
 
     def negbin_pmf(k: int) -> float:
-        return math.comb(k + r - 1, k) * (p ** r) * ((1 - p) ** k)
+        log_comb = (
+            math.lgamma(k + r)
+            - math.lgamma(k + 1)
+            - math.lgamma(r)
+        )
+        log_pmf = (
+            log_comb
+            + r * math.log(p)
+            + k * math.log(1.0 - p)
+        )
+        return math.exp(log_pmf)
 
-    max_corners = 30
-    under = sum(negbin_pmf(k) for k in range(max_corners + 1))
+    max_corners = 40
+
+    under = 0.0
+    for k in range(max_corners + 1):
+        under += negbin_pmf(k)
+
+    # 防止浮點誤差令概率超出 0 至 1
     under = min(1.0, max(0.0, under))
+
     return 1.0 - under
 
 
